@@ -9,8 +9,9 @@
 from __future__ import annotations
 
 import abc
+import asyncio
 import json
-from typing import Any, Dict
+from typing import Any, AsyncGenerator, Dict
 
 from . import config
 from .personas import PERSONAS, PERSONAS_BY_KEY
@@ -23,14 +24,24 @@ class LLMClient(abc.ABC):
     async def complete(self, system: str, user: str) -> str:  # pragma: no cover
         raise NotImplementedError
 
+    async def stream_complete(
+        self, system: str, user: str
+    ) -> AsyncGenerator[str, None]:
+        """テキストをチャンク単位で逐次 yield するデフォルト実装。
+
+        サブクラスでオーバーライドしてネイティブストリーミングを提供できる。
+        デフォルトは complete() を呼んで結果を一括 yield する。
+        """
+        yield await self.complete(system, user)
+
 
 # --------------------------------------------------------------------------- #
 # モック
 # --------------------------------------------------------------------------- #
-def _detect_persona_key(system: str) -> str | None:
-    """システムプロンプトから対応するペルソナを推定する。"""
+def _detect_persona_key(text: str) -> str | None:
+    """プロンプト本文から対応するペルソナを推定する。"""
     for persona in PERSONAS:
-        if persona.name in system or persona.key in system:
+        if persona.name in text or persona.key in text:
             return persona.key
     return None
 
@@ -63,6 +74,21 @@ def _mock_agent_reply(persona_key: str) -> str:
     return _MOCK_AGENT_LINES.get(persona_key, "（コメントなし）")
 
 
+def _mock_pm_reply() -> str:
+    return (
+        "日米同盟を軸に関係国と外交協議を加速し、エネルギー備蓄の緊急補充を閣議決定する。"
+        "国民には冷静な対応を求め、過度な緊張の高まりを抑制する。"
+    )
+
+
+def _mock_summary_reply() -> str:
+    return (
+        "（要約）日本はLNG航路の安全確保を巡る一連の危機に直面し、総理は外交と防衛の両面で"
+        "対応を重ねてきた。国内では支持率と世論ナショナリズム、周辺緊張度が揺れ動き、"
+        "財界・産業界は経済とサプライチェーンへの影響を強く懸念している。情勢は依然として流動的である。"
+    )
+
+
 def _mock_gm_reply() -> str:
     """妥当な範囲の GM JSON を返す（決定的）。"""
     payload = {
@@ -85,6 +111,23 @@ def _mock_gm_reply() -> str:
                 "regional_tension": 6,
             },
         },
+        "faction_relations_changes": {
+            "chief_cabinet_secretary": {
+                "opposition_party": -2, "zaikai": 2, "industry": 1, "public_opinion": 1,
+            },
+            "opposition_party": {
+                "chief_cabinet_secretary": -3, "zaikai": -2, "industry": -1, "public_opinion": 3,
+            },
+            "zaikai": {
+                "chief_cabinet_secretary": 2, "opposition_party": -3, "industry": 2, "public_opinion": -1,
+            },
+            "industry": {
+                "chief_cabinet_secretary": 1, "opposition_party": -2, "zaikai": 2, "public_opinion": 0,
+            },
+            "public_opinion": {
+                "chief_cabinet_secretary": 1, "opposition_party": 2, "zaikai": -1, "industry": 0,
+            },
+        },
         "narrative": (
             "総理の決断は内外に波紋を広げた。同盟国は一定の評価を示す一方、"
             "周辺国は対抗措置を示唆。市場と世論は固唾をのんで次の展開を見守っている。"
@@ -100,12 +143,127 @@ class MockLLMClient(LLMClient):
     """外部依存なしの決定的クライアント。"""
 
     async def complete(self, system: str, user: str) -> str:
-        if "ゲームマスター" in system or "GM" in system:
+        if "Game Master" in system or "GM" in system:
             return _mock_gm_reply()
-        persona_key = _detect_persona_key(system)
+        if "geopolitical analyst" in system or "アナリスト" in system:
+            return _mock_summary_reply()
+        if "Prime Minister" in system:
+            return _mock_pm_reply()
+        # 派閥名は user 側（「あなた（財界代表）の立場から」）に必ず含まれるため両方を見る。
+        persona_key = _detect_persona_key(f"{system}\n{user}")
         if persona_key:
             return _mock_agent_reply(persona_key)
         return "（モック応答）"
+
+    async def stream_complete(
+        self, system: str, user: str
+    ) -> AsyncGenerator[str, None]:
+        """ストリーミングを模倣して5文字ずつ yield する。"""
+        full = await self.complete(system, user)
+        chunk_size = 5
+        for i in range(0, len(full), chunk_size):
+            yield full[i : i + chunk_size]
+            await asyncio.sleep(0)  # イベントループへ制御を返す
+
+
+# --------------------------------------------------------------------------- #
+# OpenRouter
+# --------------------------------------------------------------------------- #
+class OpenRouterLLMClient(LLMClient):
+    """OpenRouter API クライアント。
+
+    Reasoning 対応: reasoning チャンクを <think>…</think> に変換して
+    既存の UI 表示ロジック (_format_token_line) と互換にする。
+    """
+
+    _BASE_URL = "https://openrouter.ai/api/v1"
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        model: str | None = None,
+        reasoning: bool | None = None,
+        timeout: float | None = None,
+    ) -> None:
+        self.api_key = api_key or config.openrouter_api_key()
+        self.model = model or config.openrouter_model()
+        self.reasoning = reasoning if reasoning is not None else config.openrouter_reasoning()
+        self.timeout = timeout if timeout is not None else config.request_timeout()
+        self._client = None
+
+    def _get_client(self):
+        if self._client is None:
+            try:
+                from openai import AsyncOpenAI
+            except ImportError as exc:  # pragma: no cover
+                raise RuntimeError(
+                    "openai パッケージが必要です。`pip install openai` を実行してください。"
+                ) from exc
+            self._client = AsyncOpenAI(
+                base_url=self._BASE_URL,
+                api_key=self.api_key,
+                timeout=self.timeout,
+            )
+        return self._client
+
+    def _extra_body(self) -> dict | None:
+        return {"reasoning": {"enabled": True}} if self.reasoning else None
+
+    async def complete(self, system: str, user: str) -> str:
+        client = self._get_client()
+        kwargs: dict[str, Any] = dict(
+            model=self.model,
+            messages=[
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            temperature=0.7,
+        )
+        if self.reasoning:
+            kwargs["extra_body"] = self._extra_body()
+        resp = await client.chat.completions.create(**kwargs)
+        return resp.choices[0].message.content or ""
+
+    async def stream_complete(
+        self, system: str, user: str
+    ) -> AsyncGenerator[str, None]:
+        client = self._get_client()
+        kwargs: dict[str, Any] = dict(
+            model=self.model,
+            messages=[
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            temperature=0.7,
+            stream=True,
+        )
+        if self.reasoning:
+            kwargs["extra_body"] = self._extra_body()
+
+        stream = await client.chat.completions.create(**kwargs)
+        in_reasoning = False
+        async for chunk in stream:
+            delta = chunk.choices[0].delta
+
+            # reasoning チャンク（OpenRouter 拡張フィールド）
+            reasoning_text = getattr(delta, "reasoning", None)
+            if reasoning_text is None and hasattr(delta, "model_extra"):
+                reasoning_text = (delta.model_extra or {}).get("reasoning")
+            if reasoning_text:
+                if not in_reasoning:
+                    yield "<think>"
+                    in_reasoning = True
+                yield reasoning_text
+
+            # content チャンク
+            if delta.content:
+                if in_reasoning:
+                    yield "</think>"
+                    in_reasoning = False
+                yield delta.content
+
+        if in_reasoning:
+            yield "</think>"
 
 
 # --------------------------------------------------------------------------- #
@@ -154,9 +312,29 @@ class OllamaLLMClient(LLMClient):
         )
         return resp.choices[0].message.content or ""
 
+    async def stream_complete(
+        self, system: str, user: str
+    ) -> AsyncGenerator[str, None]:
+        client = self._get_client()
+        stream = await client.chat.completions.create(
+            model=self.model,
+            messages=[
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            temperature=0.7,
+            stream=True,
+        )
+        async for chunk in stream:
+            delta = chunk.choices[0].delta.content
+            if delta:
+                yield delta
+
 
 def get_client() -> LLMClient:
-    """設定に応じてクライアントを返す。"""
+    """設定に応じてクライアントを返す。優先順位: Mock > OpenRouter > Ollama。"""
     if config.use_mock():
         return MockLLMClient()
+    if config.use_openrouter():
+        return OpenRouterLLMClient()
     return OllamaLLMClient()

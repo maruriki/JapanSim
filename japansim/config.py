@@ -30,7 +30,7 @@ def ollama_base_url() -> str:
 
 
 def ollama_model() -> str:
-    return os.environ.get("OLLAMA_MODEL", "qwen2.5:7b")
+    return os.environ.get("OLLAMA_MODEL", "qwen3.5:9b")
 
 
 def ollama_api_key() -> str:
@@ -40,3 +40,32 @@ def ollama_api_key() -> str:
 
 def request_timeout() -> float:
     return float(os.environ.get("JAPANSIM_TIMEOUT", "120"))
+
+
+def summary_interval() -> int:
+    """履歴をLLM要約する間隔（ターン数）。0 以下で無効。"""
+    try:
+        return int(os.environ.get("JAPANSIM_SUMMARY_INTERVAL", "3"))
+    except ValueError:
+        return 3
+
+
+# --------------------------------------------------------------------------- #
+# OpenRouter
+# --------------------------------------------------------------------------- #
+
+def openrouter_api_key() -> str:
+    return os.environ.get("OPENROUTER_API_KEY", "")
+
+
+def openrouter_model() -> str:
+    return os.environ.get("OPENROUTER_MODEL", "google/gemma-3-27b-it:free")
+
+
+def openrouter_reasoning() -> bool:
+    """Reasoning (thinking) を有効にするか。OPENROUTER_REASONING=1 で ON。"""
+    return _env_flag("OPENROUTER_REASONING", default=False)
+
+
+def use_openrouter() -> bool:
+    return bool(openrouter_api_key())

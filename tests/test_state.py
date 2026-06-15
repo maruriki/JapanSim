@@ -93,3 +93,68 @@ def test_apply_changes_handles_none():
     # 例外を出さずに済むこと
     S.apply_parameter_changes(gs, None)
     assert gs["parameters"]["political"]["cabinet_approval"] == 45
+
+
+def test_default_state_has_new_fields():
+    gs = S.default_game_state()
+    assert gs["summary"] == ""
+    assert gs["game_over"] is None
+    assert set(gs["agent_memory"]) == {
+        "chief_cabinet_secretary",
+        "opposition_party",
+        "zaikai",
+        "industry",
+        "public_opinion",
+    }
+
+
+def test_default_state_has_faction_relations():
+    gs = S.default_game_state()
+    rel = gs["faction_relations"]
+    from japansim.personas import PERSONAS
+    keys = {p.key for p in PERSONAS}
+    assert set(rel.keys()) == keys
+    for src_key, targets in rel.items():
+        assert src_key not in targets          # 自己評価なし
+        assert set(targets.keys()) == keys - {src_key}
+        assert all(v == 50 for v in targets.values())  # 初期値50
+
+
+def test_faction_relations_delta_capped():
+    gs = S.default_game_state()
+    S.apply_faction_relations_changes(gs, {"chief_cabinet_secretary": {"opposition_party": 100}})
+    # 50 + 10（上限）= 60
+    assert gs["faction_relations"]["chief_cabinet_secretary"]["opposition_party"] == 60
+
+
+def test_faction_relations_clamped_to_zero():
+    gs = S.default_game_state()
+    gs["faction_relations"]["opposition_party"]["zaikai"] = 5
+    S.apply_faction_relations_changes(gs, {"opposition_party": {"zaikai": -100}})
+    # 5 - 10 → clamp(0) = 0
+    assert gs["faction_relations"]["opposition_party"]["zaikai"] == 0
+
+
+def test_faction_relations_self_key_ignored():
+    gs = S.default_game_state()
+    S.apply_faction_relations_changes(gs, {"chief_cabinet_secretary": {"chief_cabinet_secretary": 10}})
+    # 自己評価キーは存在しないので無視
+    assert "chief_cabinet_secretary" not in gs["faction_relations"]["chief_cabinet_secretary"]
+
+
+def test_game_over_none_at_start():
+    assert S.check_game_over(S.default_game_state()) is None
+
+
+def test_game_over_resignation_on_zero_approval():
+    gs = S.default_game_state()
+    gs["parameters"]["political"]["cabinet_approval"] = 0
+    result = S.check_game_over(gs)
+    assert result is not None and result["type"] == "resignation"
+
+
+def test_game_over_war_on_max_tension():
+    gs = S.default_game_state()
+    gs["parameters"]["security"]["regional_tension"] = 100
+    result = S.check_game_over(gs)
+    assert result is not None and result["type"] == "war"

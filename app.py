@@ -4,17 +4,23 @@
     streamlit run app.py
 
 モックモード（デフォルト）は LLM 不要。実 LLM は環境変数:
-    JAPANSIM_MOCK=0 OLLAMA_MODEL=qwen2.5:7b streamlit run app.py
+    JAPANSIM_MOCK=0 OLLAMA_MODEL=qwen3.5:9b streamlit run app.py
 """
 
 from __future__ import annotations
 
+import asyncio
+import queue
+import threading
+import time
+from typing import Any, Dict
+
 import streamlit as st
 
 from japansim import config
-from japansim.engine import process_turn_sync
+from japansim.engine import process_turn
 from japansim.llm import get_client
-from japansim.personas import PERSONAS_BY_KEY
+from japansim.personas import PERSONAS, PERSONAS_BY_KEY, Persona
 from japansim.state import default_game_state
 
 st.set_page_config(page_title="東アジア地政学シミュレーター", page_icon="🗾", layout="wide")
@@ -34,6 +40,9 @@ PARAM_META = [
     ("security", "regional_tension", "周辺緊張度", ""),
 ]
 
+# UIポーリング間隔（秒）。小さいほど滑らか、大きいほどCPU負荷が低い。
+_POLL_INTERVAL = 0.05
+
 
 def init_session() -> None:
     if "game_state" not in st.session_state:
@@ -50,18 +59,54 @@ def _bar_value(value: float) -> float:
     return max(0.0, min(1.0, value / 100.0))
 
 
+def _val_cell(val: int) -> str:
+    if val >= 70:
+        return f"🟢{val}"
+    if val < 30:
+        return f"🔴{val}"
+    return str(val)
+
+
+def _render_faction_relations(gs: dict) -> None:
+    """派閥間好感度を 5×5 マトリクスとしてサイドバーに表示する。
+
+    行 = 評価する側、列 = 評価される側。
+    """
+    relations = gs.get("faction_relations")
+    if not relations:
+        return
+    with st.expander("📊 派閥間好感度", expanded=False):
+        col_icons = [p.icon for p in PERSONAS]
+        header = "| |" + "|".join(col_icons) + "|"
+        sep    = "|---|" + "---|" * len(PERSONAS)
+        rows = [header, sep]
+        for p_src in PERSONAS:
+            cells = [f"{p_src.icon}{p_src.name[:2]}"]
+            for p_tgt in PERSONAS:
+                if p_src.key == p_tgt.key:
+                    cells.append("─")
+                else:
+                    val = relations.get(p_src.key, {}).get(p_tgt.key, 50)
+                    cells.append(_val_cell(val))
+            rows.append("|" + "|".join(cells) + "|")
+        st.markdown("\n".join(rows))
+        st.caption("行 → 列 への好感度。🟢 ≥ 70 / 🔴 < 30")
+
+
 def render_sidebar() -> None:
     gs = st.session_state.game_state
     with st.sidebar:
         st.header("🗾 日本国 ステータス")
-        st.caption(
-            f"{gs['year']}年 {gs['month']}月 ／ 第 {gs['turn']} ターン"
-            + ("　🧪モック" if config.use_mock() else "　🤖LLM")
-        )
+        if config.use_mock():
+            mode_label = "🧪モック"
+        elif config.use_openrouter():
+            mode_label = f"🌐OpenRouter ({config.openrouter_model().split('/')[-1][:18]})"
+        else:
+            mode_label = f"🤖Ollama ({config.ollama_model()[:18]})"
+        st.caption(f"{gs['year']}年 {gs['month']}月 ／ 第 {gs['turn']} ターン　{mode_label}")
         st.button("🔄 ゲームをリセット", on_click=reset_game, use_container_width=True)
 
         p = gs["parameters"]
-        # 強調表示するパラメータ（危険域で警告）
         approval = p["political"]["cabinet_approval"]
         tension = p["security"]["regional_tension"]
         energy = p["economic"]["energy_reserve"]
@@ -84,6 +129,12 @@ def render_sidebar() -> None:
         if energy < 30:
             st.warning("⚠️ エネルギー備蓄が逼迫しています。")
 
+        summary = gs.get("summary")
+        if summary:
+            with st.expander("📜 これまでの経緯（要約）", expanded=False):
+                st.write(summary)
+
+        _render_faction_relations(gs)
         st.divider()
         for category in ("political", "economic", "security"):
             label = {"political": "政治", "economic": "経済", "security": "安全保障"}[category]
@@ -92,17 +143,19 @@ def render_sidebar() -> None:
                 if cat != category:
                     continue
                 value = p[cat][key]
-                if key == "defense_budget_gdp":
-                    st.write(f"{plabel}: **{value}{unit}**")
-                else:
-                    st.write(f"{plabel}: **{value}{unit}**")
+                st.write(f"{plabel}: **{value}{unit}**")
+                if key != "defense_budget_gdp":
                     st.progress(_bar_value(value))
 
 
 def render_turn_record(record: dict) -> None:
     """1ターン分のやり取りを表示する。"""
-    with st.chat_message("user", avatar="🎌"):
-        st.markdown(f"**総理の決断（第{record['turn']}ターン）**")
+    if record.get("auto_pm"):
+        avatar, label = "🤖", f"**総理AI の決断（第{record['turn']}ターン）**"
+    else:
+        avatar, label = "🎌", f"**総理の決断（第{record['turn']}ターン）**"
+    with st.chat_message("user", avatar=avatar):
+        st.markdown(label)
         st.write(record["player_action"])
 
     for key, text in record["reactions"].items():
@@ -120,6 +173,139 @@ def render_turn_record(record: dict) -> None:
         st.info(f"🆕 次の危機: {record['next_crisis']}")
 
 
+# --------------------------------------------------------------------------- #
+# バックグラウンドスレッドでターンを実行し、進捗をキューで受け取る
+# --------------------------------------------------------------------------- #
+
+def _run_turn_thread(
+    client, game_state: Dict[str, Any], player_action: str,
+    progress_q: queue.Queue, result_q: queue.Queue,
+) -> None:
+    """別スレッドで非同期ターン処理を実行する。
+
+    asyncio.run() を Streamlit のメインスレッド外で呼ぶことで、
+    メインスレッドがキューをポーリングしながら UI を更新できる。
+    """
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+
+    def on_phase(label: str) -> None:
+        progress_q.put(("phase", None, label))
+
+    def on_token(persona: Persona | None, partial: str) -> None:
+        progress_q.put(("token", persona, partial))
+
+    try:
+        record = loop.run_until_complete(
+            process_turn(client, game_state, player_action,
+                         on_token=on_token, on_phase=on_phase)
+        )
+        result_q.put(("ok", record))
+    except Exception as exc:
+        result_q.put(("error", exc))
+    finally:
+        loop.close()
+
+
+def _format_token_line(persona: Persona | None, partial: str) -> str:
+    """ストリーミング中のトークン行を整形する。
+
+    qwen3 等は <think>...</think> ブロックで長い内部思考を出力するため、
+    思考中かどうかを検出して表示を切り替える。
+    """
+    icon = persona.icon if persona else "⚖️"
+    name = persona.name if persona else "GM"
+    prefix = f"{icon} **{name}**："
+
+    think_open = partial.count("<think>")
+    think_close = partial.count("</think>")
+    in_think = think_open > think_close
+
+    if in_think:
+        # 思考ブロック内 → トークン数で進捗を示す
+        token_count = len(partial)
+        return f"{prefix} 🤔 Thinking… `{token_count} トークン`"
+
+    # 思考終了後（または思考なし）→ 実際の出力末尾20文字
+    if "</think>" in partial:
+        actual = partial.split("</think>")[-1].strip()
+    else:
+        actual = partial
+    tail = actual[-20:] if len(actual) > 20 else actual
+    return f"{prefix} `…{tail}`"
+
+
+def run_turn_with_live_log(
+    client, game_state: Dict[str, Any], player_action: str
+) -> Dict[str, Any]:
+    """バックグラウンドスレッドでターンを実行し、st.status でライブログを表示する。"""
+    progress_q: queue.Queue = queue.Queue()
+    result_q: queue.Queue = queue.Queue()
+
+    thread = threading.Thread(
+        target=_run_turn_thread,
+        args=(client, game_state, player_action, progress_q, result_q),
+        daemon=True,
+    )
+    thread.start()
+
+    log_lines: list[str] = []
+    # 現在ストリーミング中のログ行インデックス（-1 = なし）
+    streaming_idx: list[int] = [-1]
+
+    with st.status("各方面が反応し、情勢が動いています…", expanded=True) as status_box:
+        log_area = st.empty()
+
+        while True:
+            # キューのイベントをまとめて消費してからまとめて描画する。
+            updated = False
+            while True:
+                try:
+                    event = progress_q.get_nowait()
+                except queue.Empty:
+                    break
+
+                kind, persona, text = event
+                if kind == "phase":
+                    log_lines.append(text)
+                    streaming_idx[0] = len(log_lines) - 1
+                    updated = True
+                elif kind == "token":
+                    line = _format_token_line(persona, text)
+                    if streaming_idx[0] >= 0:
+                        log_lines[streaming_idx[0]] = line
+                    else:
+                        log_lines.append(line)
+                        streaming_idx[0] = len(log_lines) - 1
+                    updated = True
+
+            if updated:
+                log_area.markdown("\n\n".join(log_lines))
+
+            # 完了チェック
+            if not result_q.empty():
+                break
+            if not thread.is_alive():
+                break
+
+            time.sleep(_POLL_INTERVAL)
+
+        # 結果回収
+        thread.join(timeout=5)
+        result = result_q.get()
+        if result[0] == "error":
+            status_box.update(label="エラーが発生しました", state="error", expanded=True)
+            st.exception(result[1])
+            st.stop()
+
+        status_box.update(label="完了 ✓", state="complete", expanded=False)
+        return result[1]
+
+
+# --------------------------------------------------------------------------- #
+# メイン
+# --------------------------------------------------------------------------- #
+
 def main() -> None:
     init_session()
     render_sidebar()
@@ -128,19 +314,38 @@ def main() -> None:
     st.title("東アジア地政学シミュレーター")
     st.markdown("あなたは日本国の総理大臣です。危機に対し、政策と外交方針を指示してください。")
 
-    # 現在の危機を速報バナーで表示
-    st.error(f"🚨 【速報】{gs['current_crisis']}")
+    game_over = gs.get("game_over")
 
-    # これまでの履歴を表示
+    if not game_over:
+        st.error(f"🚨 【速報】{gs['current_crisis']}")
+
     for record in gs["history"]:
         render_turn_record(record)
         st.divider()
 
-    # 入力
-    action = st.chat_input("総理、ご決断を：")
+    if game_over:
+        icon = "🏳️" if game_over["type"] == "resignation" else "💥"
+        st.error(f"{icon} **GAME OVER ── {game_over['title']}**")
+        st.write(game_over["message"])
+        st.caption(f"在任: 第{gs['turn']}ターン / {gs['year']}年{gs['month']}月まで")
+        st.button("🔄 もう一度プレイする", on_click=reset_game,
+                  use_container_width=True, type="primary")
+        return
+
+    col_input, col_auto = st.columns([4, 1])
+    with col_input:
+        action = st.chat_input("総理、ご決断を：")
+    with col_auto:
+        auto_clicked = st.button(
+            "🤖 総理AIに決断させる", use_container_width=True, help="LLMが行動を自動決定します"
+        )
+
     if action:
-        with st.spinner("各方面が反応し、情勢が動いています…"):
-            record = process_turn_sync(st.session_state.client, gs, action)
+        record = run_turn_with_live_log(st.session_state.client, gs, action)
+        render_turn_record(record)
+        st.rerun()
+    elif auto_clicked:
+        record = run_turn_with_live_log(st.session_state.client, gs, None)
         render_turn_record(record)
         st.rerun()
 
